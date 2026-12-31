@@ -1,8 +1,13 @@
 import unittest
+from dataclasses import replace
+
+import numpy as np
 
 from catalog import export, parse, registry, samples
-from experiment import benchmark, error_breakdown, tune
-from router import MODES, Router
+from experiment import benchmark, calibrate_all, error_breakdown, tune
+from retrieval import PhraseIndex
+from router import LEARNED, MODES, Router
+from study import challenge_cases
 
 
 class RouteTest(unittest.TestCase):
@@ -74,6 +79,51 @@ class RouteTest(unittest.TestCase):
             th, curve = tune(self.r, budget)
             self.assertLessEqual(curve.loc[curve.阈值 == th, "大模型调用率"].item(), budget)
 
+    def test_independent_thresholds(self):
+        thresholds, curve = calibrate_all(self.r, 0.15)
+        self.assertEqual(set(thresholds), set(LEARNED))
+        selected = curve[curve.选中]
+        self.assertEqual(len(selected), 3)
+        self.assertTrue((selected.大模型调用率 <= 0.15).all())
+        for row in selected.itertuples():
+            self.assertEqual(thresholds[row.方案], row.阈值)
+
+    def test_postings_match_sparse_dot(self):
+        for q in ("查询订单", "abcABC", "订单订单订单", "不需要归档，导出购物单", "🙂", ""):
+            for vec, matrix, index in (
+                (self.r.vec, self.r.X, self.r.fast_vec),
+                (self.r.bow, self.r.bm, self.r.fast_bm),
+            ):
+                expected = (matrix @ vec.transform([q]).T).toarray().ravel()
+                np.testing.assert_allclose(index.score(q), expected, atol=1e-12)
+
+    def test_phrase_ambiguity(self):
+        t = self.r.rows[0]
+        self.assertEqual(self.r.phrases.expand("把订单存到本地"), "把订单存到本地 导出")
+        ambiguous = PhraseIndex([t, replace(t, verb="检查")])
+        self.assertEqual(ambiguous.expand(t.phrase), t.phrase)
+        self.assertEqual(self.r.phrases.expand("导出订单存到本地"), "导出订单存到本地")
+
+    def test_adaptive_cost_and_context(self):
+        q = "帮我查询订单"
+        fixed = self.r.run(q, "短语门控", 0)
+        slim = self.r.run(q, "自适应门控", 0)
+        self.assertEqual(fixed["ranked"], slim["ranked"])
+        self.assertEqual(fixed["tool"], slim["tool"])
+        self.assertEqual(len(slim["pool"]), 2)
+        self.assertEqual(len(fixed["pool"]), 5)
+        self.assertLess(slim["tokens"], fixed["tokens"])
+        self.assertLess(slim["cost"], fixed["cost"])
+        self.assertIn(slim["tool"], slim["pool"])
+        self.assertEqual(len(self.r.run("不要删除，请查询订单", "自适应门控")["pool"]), 5)
+
+    def test_challenge(self):
+        cases = challenge_cases(registry(1000))
+        self.assertEqual(len({q for q, _, _ in cases}), 30)
+        _, df = benchmark(self.r, 0.25, modes=LEARNED, cases=[("导出订单", "T0204", "独立改写")])
+        self.assertEqual(len(df), len(LEARNED))
+        self.assertTrue((df.准确率 <= df.入选率).all())
+
     def test_comparison(self):
         table, df = benchmark(self.r, 0.15)
         self.assertEqual(len(df), 40 * len(MODES))
@@ -82,6 +132,8 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(table.loc["精排小模型", "大模型调用率"], 0)
         self.assertTrue(table.loc["全量大模型", ["召回20", "召回5"]].isna().all())
         self.assertTrue((df.groupby("题号").目标.nunique() == 1).all())
+        self.assertTrue((df.准确率 <= df.入选率).all())
+        self.assertTrue((df.入选率 <= df.召回5.fillna(1)).all())
         misses = error_breakdown(df)
         self.assertEqual(len(misses), (df.query("方案 == '学习门控'").准确率 == 0).sum())
         self.assertTrue((misses.出错阶段.notna()).all())
@@ -97,6 +149,14 @@ class RouteTest(unittest.TestCase):
         self.assertTrue(app.warning)
         app.text_input[0].set_value("导出订单").run()
         self.assertEqual(app.metric[2].value, "导出订单")
+        self.assertEqual(app.radio[0].value, "自适应门控")
+        app.radio[0].set_value("学习门控").run()
+        self.assertEqual(len(app.dataframe[0].value), 5)
         app.button[0].click().run()
         self.assertFalse(app.exception)
-        self.assertGreaterEqual(len(app.dataframe), 5)
+        self.assertEqual(list(app.dataframe[2].value.index), list(MODES))
+        app.select_slider[0].set_value(1000).run()
+        app.checkbox[0].check().run()
+        app.button[0].click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(len(app.dataframe[3].value), 8)

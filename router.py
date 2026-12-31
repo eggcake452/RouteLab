@@ -10,6 +10,10 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from catalog import samples
+from retrieval import PhraseIndex, Postings
+
+LEARNED = ("学习门控", "短语门控", "自适应门控")
+OPTIMIZED = LEARNED[1:]
 
 MODES = (
     "全量大模型",
@@ -19,6 +23,7 @@ MODES = (
     "固定门控",
     "学习门控",
     "精排大模型",
+    *OPTIMIZED,
 )
 
 
@@ -60,10 +65,17 @@ class Router:
         norm = 1.5 * (0.25 + 0.75 * dl / dl.mean())
         B.data = idf[B.indices] * 2.5 * B.data / (B.data + np.repeat(norm, np.diff(B.indptr)))
         self.bm = B
+        self.phrases = PhraseIndex(rows)
+        self.fast_vec = Postings(self.vec, self.X)
+        self.fast_bm = Postings(self.bow, self.bm)
         self.sizes = {t.id: tokens(t.prompt) for t in rows}
         self.full = sum(self.sizes.values())
-        self.model = None
-        self.constant = None
+        self.gates = {}
+
+    @property
+    def model(self):
+        """The original fixed-five classifier, for callers of the first version."""
+        return self.gates.get("学习门控", (None, None))[0]
 
     def supports(self, q):
         """Require a matching object and action on the same tool in the demo."""
@@ -73,10 +85,16 @@ class Router:
         )
 
     def retrieve(self, q, mode):
-        v = (self.X @ self.vec.transform([q]).T).toarray().ravel()
+        if mode in OPTIMIZED:
+            q = self.phrases.expand(q)
+            v = self.fast_vec.score(q)
+            b = self.fast_bm.score(q)
+        else:
+            v = (self.X @ self.vec.transform([q]).T).toarray().ravel()
+            if mode != "向量小模型":
+                b = (self.bm @ self.bow.transform([q]).T).toarray().ravel()
         s = v
         if mode != "向量小模型":
-            b = (self.bm @ self.bow.transform([q]).T).toarray().ravel()
             s = 0.55 * v + 0.45 * b / max(b.max(), 1e-8)
         idx = np.argsort(-s, kind="stable")[:20]
         ranked = [(self.rows[i], float(s[i])) for i in idx]
@@ -94,6 +112,19 @@ class Router:
             ranked = sorted([(t, rerank((t, s))) for t, s in ranked], key=lambda x: -x[1])
         return ranked
 
+    @staticmethod
+    def shortlist(q, ranked, mode):
+        """Shrink only for clear literal matches with a sizeable lead."""
+        top, score = ranked[0]
+        narrow = (
+            mode == "自适应门控"
+            and score - ranked[1][1] >= 0.35
+            and (top.obj in q or top.alias in q)
+            and (top.verb in q or top.synonym in q or top.phrase in q)
+            and not re.search("不|别|只需|而是|但是", q)
+        )
+        return [tool for tool, _ in ranked[: 2 if narrow else 5]]
+
     def features(self, q, ranked, pick):
         gap = ranked[0][1] - ranked[1][1]
         return [
@@ -109,25 +140,29 @@ class Router:
 
     def fit(self):
         """Predict a successful correction, not simply a small-model error."""
-        self.model = None
-        X, y = [], []
+        training = {mode: ([], []) for mode in LEARNED}
         for q, gold, _ in samples(self.rows, "train", self.seed):
-            ranked = self.retrieve(q, "学习门控")
-            pool = [t for t, _ in ranked[:5]]
-            small = choose(q, pool)
-            big = choose(q, pool, True)
-            X.append(self.features(q, ranked, small))
-            y.append(int(small.id != gold and big.id == gold))
-        self.constant = float(np.mean(y))
-        if len(set(y)) > 1:
-            self.model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500))
-            self.model.fit(X, y)
+            baseline = self.retrieve(q, "学习门控")
+            expanded = self.retrieve(q, "短语门控")
+            for mode, (X, y) in training.items():
+                ranked = expanded if mode in OPTIMIZED else baseline
+                pool = self.shortlist(q, ranked, mode)
+                small = choose(q, pool)
+                big = choose(q, pool, True)
+                X.append(self.features(q, ranked, small))
+                y.append(int(small.id != gold and big.id == gold))
+        for mode, (X, y) in training.items():
+            model = None
+            if len(set(y)) > 1:
+                model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500))
+                model.fit(X, y)
+            self.gates[mode] = (model, float(np.mean(y)))
         return self
 
     def run(self, q, mode="学习门控", threshold=0.25, prices=(1.0, 20.0)):
         if mode not in MODES or not q.strip():
             raise ValueError("请检查模式和输入")
-        if mode == "学习门控" and self.constant is None:
+        if mode in LEARNED and mode not in self.gates:
             raise RuntimeError("请先调用 fit() 训练门控")
         if len(prices) != 2 or any(not np.isfinite(p) or p < 0 for p in prices):
             raise ValueError("需提供两种模型的非负单价")
@@ -139,18 +174,15 @@ class Router:
             upgrade = True
         else:
             ranked = self.retrieve(q, mode)
-            pool = [t for t, _ in ranked[:5]]
+            pool = self.shortlist(q, ranked, mode)
             size = sum(self.sizes[t.id] for t in pool)
             upgrade = mode == "精排大模型"
             if not upgrade:
                 small = choose(q, pool)
-                if mode == "学习门控":
+                if mode in LEARNED:
                     x = self.features(q, ranked, small)
-                    risk = (
-                        self.model.predict_proba([x])[0, 1]
-                        if self.model is not None
-                        else self.constant
-                    )
+                    model, constant = self.gates[mode]
+                    risk = model.predict_proba([x])[0, 1] if model is not None else constant
                     upgrade = risk >= threshold
                 elif mode == "固定门控":
                     upgrade = ranked[0][1] - ranked[1][1] < 0.12
@@ -165,6 +197,7 @@ class Router:
             "large": upgrade,
             "risk": risk,
             "ranked": ranked,
+            "pool": pool,
             "tokens": st + lt,
             "cost": (st * prices[0] + lt * prices[1]) / 1e6,
             "ms": elapsed,
