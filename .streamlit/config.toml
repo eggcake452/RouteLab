@@ -1,0 +1,11 @@
+[server]
+address = "127.0.0.1"
+port = 8517
+maxUploadSize = 5
+
+[browser]
+gatherUsageStats = false
+serverAddress = "localhost"
+
+[theme]
+primaryColor = "#087E76"
