@@ -19,3 +19,11 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - run: python -m unittest -v
       - run: python experiment.py --size 100 --seed 42 --budget 0.25
+      - run: python provider.py
+      - run: python audit.py
+      - name: Verify local Docker build and health
+        run: |
+          docker build -t routelab:test .
+          docker run -d --name lab -p 127.0.0.1:8517:8517 routelab:test
+          curl --fail --retry 12 --retry-connrefused --retry-delay 2 http://127.0.0.1:8517/_stcore/health
+          docker exec lab python -c "from streamlit.testing.v1 import AppTest; a=AppTest.from_file('app.py', default_timeout=60).run(); assert not a.exception and a.metric" || (docker logs lab && exit 1)

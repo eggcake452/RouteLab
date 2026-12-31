@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!requirements.txt
+!*.py
+!docs/
+docs/*
+!docs/*.csv
+!.streamlit/
+.streamlit/*
+!.streamlit/config.toml
