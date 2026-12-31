@@ -1,9 +1,12 @@
+from time import perf_counter
+
 import pandas as pd
 import streamlit as st
 
 from catalog import export, parse, registry
 from experiment import benchmark, calibrate_all, error_breakdown
-from router import LEARNED, OPTIMIZED, Router
+from planner import MODE, Planner, Session
+from router import LEARNED, Router
 from study import challenge_cases
 
 st.set_page_config(page_title="RouteLab · 工具路由实验室", layout="wide")
@@ -27,9 +30,16 @@ def calibrate(raw, seed, budget):
     return calibrate_all(train(raw, seed), budget)
 
 
+@st.cache_resource(max_entries=1)
+def load_index(raw):
+    from neural import NeuralIndex
+
+    return NeuralIndex(parse(raw))
+
+
 with st.sidebar:
     st.title("RouteLab")
-    st.caption("离线模拟  ·  不调用真实模型")
+    st.caption("本地运行  ·  不调用云端模型")
     n = st.select_slider("合成工具数量", list(range(100, 1001, 100)), 500)
     upload = st.file_uploader("替换工具库 · JSON", type="json")
     seed = int(st.number_input("划分种子", 0, 99999, 42))
@@ -38,7 +48,11 @@ with st.sidebar:
         low = st.number_input("小模型", 0.0, value=1.0)
         high = st.number_input("大模型", 0.0, value=20.0)
         st.caption("演示假设，输入与输出同价。")
-    st.caption("训练逻辑回归预测升级是否能纠错。两种模型使用规则模拟，工具不会执行。")
+        value = st.number_input(
+            "一次纠错的假设价值（元）", 0.0, value=0.01, step=0.001, format="%.3f"
+        )
+    engine = st.selectbox("检索引擎", ["词法检索", "本地 BGE 混合精排"])
+    st.caption("升级上限用于任务规划的会话配额，以及对照实验中的验证集。切换配置会重置规划会话。")
 
 try:
     raw = upload.getvalue().decode("utf-8-sig") if upload else export(registry(n))
@@ -48,83 +62,93 @@ except (TypeError, ValueError, KeyError) as err:
     st.error(f"无法载入工具库，请检查 JSON 字段和数据格式。{err}")
     st.stop()
 
+neural = None
+if engine != "词法检索":
+    try:
+        with st.spinner("正在本地创建神经索引…"):
+            neural = load_index(raw)
+    except (ImportError, OSError, ValueError, RuntimeError) as err:
+        st.error(
+            f"未能加载可选模型。请安装 requirements-neural.txt 并运行 python neural.py --download，或切回词法检索。{err}"
+        )
+        st.stop()
 rows = router.rows
 prices = low, high
 st.title("低成本 AI 工具路由")
-st.caption(f"{len(rows)} 个工具  ·  TF-IDF + BM25  ·  召回 20 条  ·  按需选出 2 或 5 条")
-demo, lab, lib = st.tabs(["单次路由", "对照实验", "工具库"])
+st.caption(f"路由工作台    /    {len(rows)} 个工具    /    {engine}    /    本地模拟")
+demo, lab, lib = st.tabs(["任务规划", "对照实验", "工具库"])
 with demo:
-    mode = st.radio(
-        "路由策略",
-        LEARNED,
-        index=2,
-        horizontal=True,
-        help="学习门控固定传 5 个候选。短语门控补充口语对应的操作。自适应门控再按分差和词语匹配决定是否减至 2 个。",
+    st.subheader("选择工具，先检查意图")
+    st.caption("支持否定、顺序任务和缺少信息时的澄清。所有结果只供预览，不会执行。")
+    context = (raw, seed, budget, prices, engine, value)
+    if st.session_state.get("scope") != context:
+        st.session_state.scope = context
+        st.session_state.memory = Session()
+        st.session_state.pop("last", None)
+    memory = st.session_state.memory
+    planner = Planner(router, thresholds[MODE], prices, value, memory, neural, budget)
+    with st.form("plan"):
+        q = st.text_input(
+            "描述需求，按回车分析",
+            "先查询订单，再统计订单，不要删除订单" if not upload else rows[0].name,
+            max_chars=500,
+        )
+        submit = st.form_submit_button("生成工具计划", type="primary")
+    if submit or "last" not in st.session_state:
+        started = perf_counter()
+        steps = planner.plan(q)
+        st.session_state.last = (q, steps, (perf_counter() - started) * 1000)
+    request, steps, ms = st.session_state.last
+    st.caption("本次输入 · " + request)
+    a, b, c, d = st.columns(4)
+    a.metric("推荐步骤", sum(s.tool is not None for s in steps))
+    b.metric("估算 Token", sum(s.tokens for s in steps))
+    c.metric("模拟费用", f"¥{sum(s.cost for s in steps):.6f}")
+    d.metric("本机规划耗时", f"{ms:.2f} ms")
+    for i, step in enumerate(steps, 1):
+        if not step.tool:
+            st.warning(step.reason)
+            continue
+        with st.container(border=True):
+            left, right = st.columns([3, 1])
+            left.markdown(f"**{i:02}　{step.tool.name}**")
+            right.caption(step.route + "　·　" + step.tool.id)
+            if step.review:
+                st.warning("需要人工确认。请核对对象、权限与操作范围。")
+            st.caption(step.reason)
+            with st.expander("候选与反馈"):
+                if step.pool:
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {"编号": t.id, "工具": t.name, "功能描述": t.description}
+                                for t in step.pool
+                            ]
+                        ),
+                        hide_index=True,
+                        width="stretch",
+                    )
+                st.caption("反馈只影响本会话后续推荐。标为不合适后，会暂时屏蔽此工具。")
+                yes, no = st.columns(2)
+                if yes.button("推荐正确", key=f"yes-{i}"):
+                    memory.feedback(step.tool, True)
+                    st.success("已记录正反馈。")
+                if no.button("不合适", key=f"no-{i}"):
+                    memory.feedback(step.tool, False)
+                    st.info("下一次规划将排除此工具。")
+    st.caption(
+        f"当前会话  ·  已评估 {memory.requests} 步  ·  升级 {memory.upgrades} 次  ·  只读意图缓存 {len(memory.cache)} 条  ·  禁用 {len(memory.blocked)} 个工具"
     )
-    th = thresholds[mode]
-    q = st.text_input(
-        "输入一个任务，按回车更新",
-        "把订单存到本地" if not upload else rows[0].name,
-        max_chars=500,
+    if st.button("重置会话"):
+        st.session_state.pop("scope", None)
+        st.rerun()
+    st.caption(
+        "试试「把订单存到本地，并且不要删除订单」「删除的文档还在回收站，能找回来吗」「不要删除订单」。"
     )
-    if q.strip() and not router.supports(q):
-        st.warning("未找到同时匹配对象和操作的工具。请补充任务，或到工具库查看支持的操作。")
-    elif q.strip():
-        r = router.run(q, mode, threshold=th, prices=prices)
-        limit = len(r["pool"])
-        a, b, c, d = st.columns(4)
-        a.metric("小模型初选", r["small"].name)
-        b.metric("升级纠错评分", f"{r['risk']:.1%}")
-        c.metric("最终推荐", r["tool"].name)
-        original = (
-            router.run(q, "学习门控", thresholds["学习门控"], prices) if mode in OPTIMIZED else r
-        )
-        d.metric(
-            "估算 Token",
-            r["tokens"],
-            f"{r['tokens'] - original['tokens']:+d} 对比原版" if mode in OPTIMIZED else None,
-            delta_color="inverse",
-        )
-        decision = "升级到大模型" if r["large"] else "保留小模型选择"
-        label = f"{th:.0%}" if th <= 1 else "禁用升级"
-        st.info(
-            f"{decision}　·　验证集所选阈值为 {label}　·　模拟费用 ¥{r['cost']:.6f}　·　本机 {r['ms']:.2f} ms"
-        )
-        if mode in OPTIMIZED:
-            expanded = router.phrases.expand(q)
-            if expanded != q:
-                st.caption(
-                    f"检索时补充操作词「{expanded[len(q) :].strip()}」。原版推荐「{original['tool'].name}」。"
-                )
-        st.markdown(f"#### 传给模型的 {limit} 个候选")
-        if mode == "自适应门控":
-            gap = r["ranked"][0][1] - r["ranked"][1][1]
-            st.caption(
-                f"前两名分差 {gap:.3f}。分差至少 0.35、首位对象和操作都命中、未检测到否定或转折词时，保留 2 个候选；否则保留 5 个。"
-            )
-        st.dataframe(
-            pd.DataFrame(
-                [
-                    {
-                        "排名": i,
-                        "编号": t.id,
-                        "工具": t.name,
-                        "功能描述": t.description,
-                        "排序分": round(s, 4),
-                        "选中": "✓" if t == r["tool"] else "",
-                    }
-                    for i, (t, s) in enumerate(r["ranked"][:limit], 1)
-                ]
-            ),
-            hide_index=True,
-            width="stretch",
-        )
-        st.caption(
-            "排序分用于比较候选。纠错评分来自训练集上“小模型错且大模型对”的标签，尚未做概率校准。"
-        )
-        st.caption("可试试「帮我查询订单」「把订单存到本地」。示例只覆盖合成库中的单工具任务。")
+
 
 with lab:
+    st.caption("本页固定复现历史九种封闭集策略，强制选出工具，不套用规划页的约束、缓存和神经精排。")
     st.subheader("在同一批测试题上比较九种策略")
     st.write(
         "三种学习型策略各自按相同预算选择阈值。测试集升级率可能超过验证上限。合成题与短语索引共用词典。"
