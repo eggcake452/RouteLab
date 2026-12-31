@@ -25,5 +25,5 @@ jobs:
         run: |
           docker build -t routelab:test .
           docker run -d --name lab -p 127.0.0.1:8517:8517 routelab:test
-          curl --fail --retry 12 --retry-connrefused --retry-delay 2 http://127.0.0.1:8517/_stcore/health
+          curl --fail --retry 20 --retry-all-errors --retry-delay 2 --max-time 5 http://127.0.0.1:8517/_stcore/health || (docker logs lab && exit 1)
           docker exec lab python -c "from streamlit.testing.v1 import AppTest; a=AppTest.from_file('app.py', default_timeout=60).run(); assert not a.exception and a.metric" || (docker logs lab && exit 1)

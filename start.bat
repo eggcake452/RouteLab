@@ -11,6 +11,13 @@ if errorlevel 1 (
   "%PY%" -m pip install -r requirements.txt
   if errorlevel 1 goto fail
 )
+if exist "models\rank\model_quantized.onnx" (
+  "%PY%" -c "import onnxruntime, tokenizers" >nul 2>&1
+  if errorlevel 1 (
+    "%PY%" -m pip install -r requirements-neural.txt
+    if errorlevel 1 goto fail
+  )
+)
 "%PY%" -m streamlit run app.py
 if not errorlevel 1 exit /b 0
 :fail
