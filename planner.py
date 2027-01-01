@@ -6,16 +6,19 @@ from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 
 from catalog import Tool
+from language import can_inherit, focus_object, infer_actions, normalize_clause
 from router import choose, tokens
 
 MODE = "自适应门控"
 READ = {"查询", "统计", "汇总", "排序", "筛选", "对比", "校验", "翻译"}
 NEGATIVE = re.compile(
-    r"不|别|勿|禁止|严禁|无需|拒绝|停止(?!提醒)|取消(?!订阅|关注)|免于|先缓|暂缓|避免"
+    r"不|(?<!类)别|勿|禁止|严禁|无需|拒绝|停止(?!提醒)|取消(?!订阅|关注)|免于|先缓|暂缓|避免"
+    r"|(?:没(?:有)?|从未|未曾)(?:说|让|要求|叫|授权|同意|打算|准备|想|决定)"
 )
 SPLIT = re.compile(r"[，,。；;！!\n]+|然后|之后再|接着|而是|但是|只需|并且|再(?=把|请|帮|将|对)")
 ALIASES = {
     "查一下": "查询",
+    "查下": "查询",
     "查一查": "查询",
     "查看": "查询",
     "列出": "查询",
@@ -24,6 +27,7 @@ ALIASES = {
     "删掉": "删除",
     "删": "删除",
     "更改": "修改",
+    "改下": "修改",
     "取消关注": "取消订阅",
     "下载到本地": "导出",
 }
@@ -89,6 +93,7 @@ class Planner:
         self.session = session or Session()
         self.neural = neural
         self.by_id = {t.id: t for t in router.rows}
+        self.operations = {t.verb for t in router.rows}
         self.words = defaultdict(set)
         self.objects = defaultdict(set)
         for t in router.rows:
@@ -110,23 +115,36 @@ class Planner:
         """Return an ordered plan, or reject the whole plan on unresolved constraints."""
         tasks, denied, excluded = [], set(), set()
         context = set()
+        fresh_topic = False
         if re.search(
             r"撤销|撤回|取消(?:刚才|刚刚|上一步|前面|请求|要求|指令)|算了|作废|说错了|打住|作罢|当我没说|先等等",
             q,
         ):
             return [], "检测到撤回或中止请求，请重新说明当前意图。"
-        if re.search("不要再|不想再|别再|无需再|禁止再", q):
-            return [], "请重新描述要执行的操作，不会将被否定的动作作为目标。"
-        # A past state ("删除的文件") is not an instruction to repeat that action.
-        q = re.sub(r"(?:已被|已经|已)?(?:删除|移除|归档|修改|取消订阅)(?:过|掉)?的", "", q)
-        q = re.sub(r"(?:已被|已经|已)(?:删除|移除|归档|修改)(?:过|掉|了)?", "", q)
+        # Keep 再 within the negative clause, but still process independent
+        # positive requests such as 查询订单，不要再删除订单.
+        q = re.sub(r"(不要|不想|别|无需|禁止|不必|不用|勿|不能|不准)再", r"\1", q)
+        if "撤掉" in q:
+            return [], "“撤掉”可能指撤回申请，也可能指删除记录。请明确要做的操作和对象。"
+        if "文件夹" in q and "文件夹" not in self.objects:
+            return [], "工具库中没有文件夹操作，请检查要处理的是文件还是文件夹。"
         q = re.sub(r"(?<!不要)(?<!别)(?<!不)再(?=" + self.verbs.pattern + r")", "，", q)
-        for part in filter(None, (p.strip() for p in SPLIT.split(q))):
-            objs = {o for term in self.entities.findall(part) for o in self.objects[term]}
-            acts = {a for term in self.verbs.findall(part) for a in self.words[term]}
-            if NEGATIVE.search(part):
+        for clause in filter(None, (p.strip() for p in SPLIT.split(q))):
+            part = normalize_clause(clause, self.verbs)
+            if re.search("取消订阅|取消关注", part) and "取消订阅" not in self.operations:
+                return [], "目录中缺少取消订阅操作，不能用订阅替代。"
+            explicit = {a for term in self.verbs.findall(part) for a in self.words[term]}
+            acts = infer_actions(part, explicit)
+            mentions = list(self.entities.finditer(part))
+            negative = NEGATIVE.search(part)
+            if not negative:
+                part, mentions = focus_object(part, mentions, acts)
+            objs = {o for match in mentions for o in self.objects[match[0]]}
+            if negative:
+                fresh_topic = False
                 if len(objs) == 1 and acts:
                     context = objs
+                    fresh_topic = acts == {"订阅"} and "不订阅" in part
                 if acts:
                     denied.update((obj, act) for act in acts for obj in objs or {None})
                 elif objs:
@@ -136,28 +154,33 @@ class Planner:
                 continue
             if len(acts) > 1 or len(objs) > 1 or re.search("或者|还是|是否|能否删除|要不要", part):
                 return [], "有多个可能的对象或操作，请逐步说明。"
+            if acts == {"统计"} and re.search(r"和|以及|与|或(?!许)|、", part):
+                return [], "统计范围不唯一，请分别说明要计数的对象。"
+            if acts - self.operations:
+                return [], "当前工具库没有所需操作，请选择其他工具或扩大目录。"
+            if fresh_topic and objs and context != objs and not acts:
+                return [], "前后提到了不同对象，请明确要处理哪一个。"
             if objs:
                 context = objs
             if acts:
-                if not objs and context:
-                    # Do not apply an unknown target to a previous object's tool.
-                    tail = self.verbs.sub("", part)
-                    tail = re.sub(
-                        "请|帮我|麻烦|再|把|它们|这个|它|一下|一次|然后|进行|吧|就好|这些|需要|能|吗|给我|将|只|做个|了|版|[？? ]",
-                        "",
-                        tail,
-                    )
-                    if tail or (
-                        not (acts <= READ) and not re.search("它|这个|这些|找回|留个副本", part)
-                    ):
-                        return [], "请明确指出该操作的对象。"
+                if (
+                    not objs
+                    and context
+                    and not can_inherit(part, acts, self.verbs, READ, fresh_topic=fresh_topic)
+                ):
+                    return [], f"请说明要{next(iter(acts))}的对象，避免误用前一个对象。"
                 tasks.append((part, next(iter(acts)), next(iter(context), None)))
+                fresh_topic = False
             elif objs and tasks and not tasks[-1][2]:
                 text, act, _ = tasks[-1]
                 tasks[-1] = (text + part, act, next(iter(objs)))
             elif objs and tasks and next(iter(objs)) != tasks[-1][2]:
                 return [], "有未指定操作的对象，请拆分任务。"
+            else:
+                fresh_topic = bool(objs) and not tasks
         if not tasks:
+            if context and not (denied or excluded):
+                return [], f"希望对{next(iter(context))}做什么？请补充操作。"
             return (
                 [],
                 "已排除否定指令。"
@@ -167,8 +190,10 @@ class Planner:
         if len(tasks) > 6:
             return [], "请拆分为不超过六步的请求。"
         for _, act, obj in tasks:
-            if not obj or obj in excluded or (obj, act) in denied or (None, act) in denied:
-                return [], "操作存在冲突或缺少对象，暂不推荐。"
+            if not obj:
+                return [], f"请说明要{act}的对象。"
+            if obj in excluded or (obj, act) in denied or (None, act) in denied:
+                return [], "同一个操作被要求执行又被排除，请确认当前意图。"
         return tasks, ""
 
     def plan(self, q, *, direct=True, allow_large=True):
@@ -182,11 +207,13 @@ class Planner:
     def route(self, text, act, obj, direct, allow_large):
         self.session.requests += 1
         key = (obj, act)
+        inherited = not any(self.objects[w] == {obj} for w in self.entities.findall(text))
+        note = f"沿用本次请求前文的对象“{obj}”。" if inherited else ""
         cached = self.by_id.get(self.session.cache.get(key))
         if cached and cached.id not in self.session.blocked:
-            return Decision(text, "缓存", "已复用同一对象和操作的只读工具标识。", cached)
+            return Decision(text, "缓存", note + "已复用同一对象和操作的只读工具标识。", cached)
         query = text
-        if not any(self.objects[w] == {obj} for w in self.entities.findall(text)):
+        if inherited:
             query += obj
         if act not in query and act not in self.router.phrases.expand(query):
             query += " " + act
@@ -203,7 +230,7 @@ class Planner:
         if direct and act in READ and len(pool) == 2 and valid(pool[0]):
             self.session.remember(pool[0])
             return Decision(
-                text, "直接命中", "只读意图明确，前两名分差达到阈值。", pool[0], pool=pool
+                text, "直接命中", note + "只读意图明确，前两名分差达到阈值。", pool[0], pool=pool
             )
         small = choose(query, pool)
         x = self.router.features(query, ranked, small)
@@ -236,4 +263,4 @@ class Planner:
             reason += " 涉及写入或外部影响，仅供确认。"
         else:
             self.session.remember(pick)
-        return Decision(text, route, reason, pick, st + lt, charge, upgrade, pool)
+        return Decision(text, route, note + reason, pick, st + lt, charge, upgrade, pool)

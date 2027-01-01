@@ -79,7 +79,7 @@ st.caption(f"路由工作台    /    {len(rows)} 个工具    /    {engine}    /
 demo, lab, lib = st.tabs(["任务规划", "对照实验", "工具库"])
 with demo:
     st.subheader("选择工具，先检查意图")
-    st.caption("支持否定、顺序任务和缺少信息时的澄清。所有结果只供预览，不会执行。")
+    st.caption("同一句里可以先说对象，再说操作。对象有歧义时会请求澄清。只推荐工具，不执行操作。")
     context = (raw, seed, budget, prices, engine, value)
     if st.session_state.get("scope") != context:
         st.session_state.scope = context
@@ -143,7 +143,7 @@ with demo:
         st.session_state.pop("scope", None)
         st.rerun()
     st.caption(
-        "试试「把订单存到本地，并且不要删除订单」「删除的文档还在回收站，能找回来吗」「不要删除订单」。"
+        "试试「这张票据填错了，麻烦改一下金额」「上周工单有几条」「查询订单，不要再删除订单」。"
     )
 
 
